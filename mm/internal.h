@@ -628,6 +628,9 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 #endif
 #define ALLOC_KSWAPD		0x800 /* allow waking of kswapd, __GFP_KSWAPD_RECLAIM set */
 
+/* Flags that mean GFP_ATOMIC */
+#define ALLOC_MASK_ATOMIC (ALLOC_HARDER|ALLOC_HIGH)
+
 enum ttu_flags;
 struct tlbflush_unmap_batch;
 

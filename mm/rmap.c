@@ -816,6 +816,9 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 		}
 
 		if (pvmw.pte) {
+			pte_t pteval;
+			bool young = false;
+
 			trace_android_vh_look_around(&pvmw, page, vma, &referenced);
 			if (lru_gen_enabled() && pte_young(*pvmw.pte) &&
 			    !(vma->vm_flags & (VM_SEQ_READ | VM_RAND_READ))) {
@@ -823,8 +826,7 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 				referenced++;
 			}
 
-			pte_t pteval = ptep_get(pvmw.pte);
-			bool young = false;
+			pteval = ptep_get(pvmw.pte);
 
 			/*
 			 * PFN swap PTEs, such as device-exclusive ones, that

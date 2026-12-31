@@ -187,10 +187,8 @@ static bool backing_data_changed(struct fuse_inode *fi, struct dentry *entry,
 	int err;
 	bool ret = true;
 
-	if (!entry || !fi->backing_inode) {
-		ret = false;
-		goto put_backing_file;
-	}
+	if (!entry || !fi->backing_inode)
+		return false;
 
 	get_fuse_backing_path(entry, &new_backing_path);
 	new_backing_inode = fi->backing_inode;
@@ -213,9 +211,6 @@ put_bpf:
 put_inode:
 	iput(new_backing_inode);
 	path_put(&new_backing_path);
-put_backing_file:
-	if (bpf_arg->backing_file)
-		fput(bpf_arg->backing_file);
 	return ret;
 }
 #endif
@@ -235,6 +230,7 @@ static int fuse_dentry_revalidate(struct dentry *entry, unsigned int flags)
 	struct dentry *parent;
 	struct fuse_mount *fm;
 	struct fuse_inode *fi;
+	struct fuse_entry_bpf bpf_arg = {0};
 	int ret;
 
 	inode = d_inode_rcu(entry);
@@ -256,7 +252,6 @@ static int fuse_dentry_revalidate(struct dentry *entry, unsigned int flags)
 	if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
 		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
 		struct fuse_entry_out outarg;
-		struct fuse_entry_bpf bpf_arg;
 		FUSE_ARGS(args);
 		struct fuse_forget_link *forget;
 		u64 attr_version;
@@ -303,7 +298,8 @@ static int fuse_dentry_revalidate(struct dentry *entry, unsigned int flags)
 			fi = get_fuse_inode(inode);
 			if (outarg.nodeid != get_node_id(inode) ||
 #ifdef CONFIG_FUSE_BPF
-			    (ret == sizeof(bpf_arg.out) &&
+			    (fuse_bpf_backing_allowed(fm->fc) &&
+			     ret == sizeof(bpf_arg.out) &&
 					    backing_data_changed(fi, entry, &bpf_arg)) ||
 #endif
 			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT)) {
@@ -340,6 +336,7 @@ static int fuse_dentry_revalidate(struct dentry *entry, unsigned int flags)
 	}
 	ret = 1;
 out:
+	fuse_entry_bpf_put(&bpf_arg);
 	return ret;
 
 invalid:
@@ -522,7 +519,7 @@ int fuse_lookup_name(struct super_block *sb, u64 nodeid, const struct qstr *name
 	err = fuse_simple_request(fm, &args);
 
 #ifdef CONFIG_FUSE_BPF
-	if (err == sizeof(bpf_arg.out)) {
+	if (fuse_bpf_backing_allowed(fm->fc) && err == sizeof(bpf_arg.out)) {
 		/* TODO Make sure this handles invalid handles */
 		struct file *backing_file;
 		struct inode *backing_inode;
@@ -589,8 +586,7 @@ int fuse_lookup_name(struct super_block *sb, u64 nodeid, const struct qstr *name
  out_put_forget:
 	kfree(forget);
  out:
-	if (bpf_arg.backing_file)
-		fput(bpf_arg.backing_file);
+	fuse_entry_bpf_put(&bpf_arg);
 	return err;
 }
 

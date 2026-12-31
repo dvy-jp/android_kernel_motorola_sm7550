@@ -11,6 +11,8 @@ static struct class *bt_class;
 static void bt_link_release(struct device *dev)
 {
 	struct hci_conn *conn = to_hci_conn(dev);
+
+	put_device(dev->parent);
 	kfree(conn);
 }
 
@@ -18,6 +20,12 @@ static const struct device_type bt_link = {
 	.name    = "link",
 	.release = bt_link_release,
 };
+
+/* Only RFCOMM ttys need to move before their sysfs parent goes away. */
+static int match_rfcomm_tty(struct device *dev, void *data)
+{
+	return !strncmp(dev_name(dev), "rfcomm", 6);
+}
 
 void hci_conn_init_sysfs(struct hci_conn *conn)
 {
@@ -27,7 +35,8 @@ void hci_conn_init_sysfs(struct hci_conn *conn)
 
 	conn->dev.type = &bt_link;
 	conn->dev.class = bt_class;
-	conn->dev.parent = &hdev->dev;
+	/* Children can keep the connection alive after device_del(). */
+	conn->dev.parent = get_device(&hdev->dev);
 
 	device_initialize(&conn->dev);
 }
@@ -61,16 +70,17 @@ void hci_conn_del_sysfs(struct hci_conn *conn)
 		return;
 	}
 
-	/* If there are devices using the connection as parent reset it to NULL
-	 * before unregistering the device.
-	 */
+	/* Other children may already be unregistering on another CPU. */
 	while (1) {
 		struct device *dev;
 
-		dev = device_find_any_child(&conn->dev);
+		dev = device_find_child(&conn->dev, NULL, match_rfcomm_tty);
 		if (!dev)
 			break;
-		device_move(dev, NULL, DPM_ORDER_DEV_LAST);
+		if (device_move(dev, NULL, DPM_ORDER_DEV_LAST)) {
+			put_device(dev);
+			break;
+		}
 		put_device(dev);
 	}
 

@@ -38,9 +38,6 @@ struct cc_limits_data {
 	struct thermal_cooling_device	*cdev;
 };
 
-static DEFINE_MUTEX(cc_list_lock);
-static LIST_HEAD(cc_cdev_list);
-
 static int cc_set_cur_state(struct thermal_cooling_device *cdev,
 				 unsigned long state)
 {
@@ -101,7 +98,7 @@ static int fetch_opp_table(struct device *dev,
 
 	max_opp_ct = dev_pm_opp_get_opp_count(dev);
 	if (max_opp_ct <= 0)
-		return max_opp_ct;
+		return max_opp_ct ?: -EPROBE_DEFER;
 
 	freq_table = kcalloc(max_opp_ct, sizeof(*freq_table), GFP_KERNEL);
 	if (!freq_table)
@@ -178,7 +175,7 @@ static struct cc_limits_data *opp_init(int *cpus)
 {
 	int cpu1, cpu2;
 	struct device *cpu1_dev, *cpu2_dev;
-	struct limits_freq_table *cpu1_freq_table, *cpu2_freq_table;
+	struct limits_freq_table *cpu1_freq_table = NULL, *cpu2_freq_table = NULL;
 	struct limits_freq_table *cpu_freq_table[CPU_MAP_CT];
 	int table_ct[CPU_MAP_CT], ret = 0;
 	struct cc_limits_data *cc_cdev = NULL;
@@ -196,16 +193,22 @@ static struct cc_limits_data *opp_init(int *cpus)
 		return ERR_PTR(-ENODEV);
 	}
 	table_ct[0] = fetch_opp_table(cpu1_dev, &cpu1_freq_table);
-	if (table_ct[0] <= 0)
+	if (table_ct[0] <= 0) {
+		ret = table_ct[0];
 		goto opp_err_exit;
+	}
 
 	table_ct[1] = fetch_opp_table(cpu2_dev, &cpu2_freq_table);
-	if (table_ct[1] <= 0)
+	if (table_ct[1] <= 0) {
+		ret = table_ct[1];
 		goto opp_err_exit;
+	}
 
 	cc_cdev = kzalloc(sizeof(*cc_cdev), GFP_KERNEL);
-	if (!cc_cdev)
+	if (!cc_cdev) {
+		ret = -ENOMEM;
 		goto opp_err_exit;
+	}
 	cpu_freq_table[0] = cpu1_freq_table;
 	cpu_freq_table[1] = cpu2_freq_table;
 	ret = build_unified_table(cc_cdev, cpu_freq_table, table_ct, cpus,
@@ -224,45 +227,64 @@ opp_err_exit:
 		kfree(cc_cdev);
 	}
 
-	return ERR_PTR(-EPROBE_DEFER);
+	return ERR_PTR(ret);
 }
 
-static int cc_init(struct device_node *np, int *cpus)
+static void cc_free(struct cc_limits_data *cc_cdev)
+{
+	int idx;
+
+	for (idx = 0; idx < CPU_MAP_CT; idx++) {
+		if (freq_qos_request_active(&cc_cdev->cc_qos_req[idx]))
+			freq_qos_remove_request(&cc_cdev->cc_qos_req[idx]);
+	}
+	kfree(cc_cdev->map_freq);
+	kfree(cc_cdev);
+}
+
+static int cc_register(struct list_head *devices, struct device_node *np,
+		       struct cc_limits_data *cc_cdev)
+{
+	strscpy(cc_cdev->cdev_name, np->name, sizeof(cc_cdev->cdev_name));
+	cc_cdev->cdev = thermal_of_cooling_device_register(np, cc_cdev->cdev_name,
+							  cc_cdev, &cc_cooling_ops);
+	if (IS_ERR(cc_cdev->cdev))
+		return PTR_ERR(cc_cdev->cdev);
+
+	list_add(&cc_cdev->node, devices);
+	return 0;
+}
+
+static int cc_init(struct list_head *devices, struct device_node *np,
+		   int *cpus)
 {
 	struct cc_limits_data *cc_cdev;
 	int idx = 0, ret = 0;
 	struct cpufreq_policy *policy;
 
-	mutex_lock(&cc_list_lock);
-	list_for_each_entry(cc_cdev, &cc_cdev_list, node) {
+	list_for_each_entry(cc_cdev, devices, node) {
 		if ((cpus[0] == cc_cdev->cpu_map[0] &&
 			cpus[1] == cc_cdev->cpu_map[1]) ||
 			(cpus[0] == cc_cdev->cpu_map[1] &&
 			cpus[1] == cc_cdev->cpu_map[0])) {
-			mutex_unlock(&cc_list_lock);
 			return 0;
 		}
 	}
 	policy = cpufreq_cpu_get(cpus[0]);
 	if (!policy) {
 		pr_err("No policy for CPU:%d. Defer.\n", cpus[0]);
-		mutex_unlock(&cc_list_lock);
 		return -EPROBE_DEFER;
 	}
 	if (cpumask_test_cpu(cpus[1], policy->related_cpus)) {
 		pr_err("CPUs:%d %d are related.\n", cpus[0], cpus[1]);
 		cpufreq_cpu_put(policy);
-		mutex_unlock(&cc_list_lock);
 		return -EINVAL;
 	}
 	cpufreq_cpu_put(policy);
 
 	cc_cdev = opp_init(cpus);
-	if (IS_ERR(cc_cdev)) {
-		ret = PTR_ERR(cc_cdev);
-		mutex_unlock(&cc_list_lock);
-		return ret;
-	}
+	if (IS_ERR(cc_cdev))
+		return PTR_ERR(cc_cdev);
 	for (idx = 0; idx < CPU_MAP_CT; idx++) {
 		policy = cpufreq_cpu_get(cc_cdev->cpu_map[idx]);
 		if (!policy) {
@@ -280,50 +302,43 @@ static int cc_init(struct device_node *np, int *cpus)
 			goto cc_err_exit;
 		}
 	}
-	snprintf(cc_cdev->cdev_name, THERMAL_NAME_LENGTH,
-			np->name);
-	cc_cdev->cdev = thermal_of_cooling_device_register(
-					np, cc_cdev->cdev_name, cc_cdev,
-					&cc_cooling_ops);
-	list_add(&cc_cdev->node, &cc_cdev_list);
-	mutex_unlock(&cc_list_lock);
-	return 0;
+	ret = cc_register(devices, np, cc_cdev);
+	if (!ret)
+		return 0;
 cc_err_exit:
-	mutex_unlock(&cc_list_lock);
-	for (idx = 0; idx < CPU_MAP_CT; idx++)
-		freq_qos_remove_request(&cc_cdev->cc_qos_req[idx]);
-	kfree(cc_cdev->map_freq);
-	kfree(cc_cdev);
-
+	cc_free(cc_cdev);
 	return ret;
 }
 
-static int cc_init_single_cluster(struct device_node *np, int cpu)
+static int cc_init_single_cluster(struct list_head *devices,
+				  struct device_node *np, int cpu)
 {
 	struct cc_limits_data *cc_cdev;
-	int ret = 0;
 	struct cpufreq_policy *policy;
-	int freq_count = 0, i;
-	struct limits_freq_map *freq_map = NULL;
+	struct limits_freq_map *freq_map;
+	int freq_count, i, ret;
 
 	policy = cpufreq_cpu_get(cpu);
-	if (!policy) {
-		pr_err("No policy for CPU:%d. Defer.\n", cpu);
+	if (!policy)
 		return -EPROBE_DEFER;
+
+	freq_count = cpufreq_table_count_valid_entries(policy);
+	if (freq_count <= 0) {
+		ret = freq_count ?: -EINVAL;
+		goto put_policy;
 	}
 
 	cc_cdev = kzalloc(sizeof(*cc_cdev), GFP_KERNEL);
-	if (!cc_cdev)
-		goto cc_err_exit;
-
-	freq_count = cpufreq_table_count_valid_entries(policy);
-	if (!freq_count) {
-		pr_debug("CPU%d freq policy table count error%d\n",
-			cpu, freq_count);
-		goto cc_err_exit;
+	if (!cc_cdev) {
+		ret = -ENOMEM;
+		goto put_policy;
 	}
 
 	freq_map = kcalloc(freq_count, sizeof(*freq_map), GFP_KERNEL);
+	if (!freq_map) {
+		ret = -ENOMEM;
+		goto free_data;
+	}
 
 	for (i = 0; i < freq_count; i++) {
 		if (policy->freq_table_sorted ==
@@ -338,36 +353,34 @@ static int cc_init_single_cluster(struct device_node *np, int cpu)
 	cc_cdev->thermal_state = 0;
 	cc_cdev->map_freq_ct = freq_count - 1;
 	cc_cdev->cpu_map[0] = cpu;
+	cc_cdev->cpu_map[1] = -1;
 	cc_cdev->map_freq = freq_map;
 
 	ret = freq_qos_add_request(&policy->constraints,
 			   &cc_cdev->cc_qos_req[0], FREQ_QOS_MAX,
 			   cc_cdev->map_freq[0].frequency[0]);
+	if (ret >= 0)
+		ret = cc_register(devices, np, cc_cdev);
+	if (!ret)
+		goto put_policy;
+free_data:
+	cc_free(cc_cdev);
+put_policy:
 	cpufreq_cpu_put(policy);
-	if (ret < 0) {
-		pr_err("CPU%d Failed to add freq constraint (%d)\n",
-				cc_cdev->cpu_map[0], ret);
-		goto cc_err_exit;
-	}
-
-	snprintf(cc_cdev->cdev_name, THERMAL_NAME_LENGTH,
-			np->name);
-	cc_cdev->cdev = thermal_of_cooling_device_register(
-					np, cc_cdev->cdev_name, cc_cdev,
-					&cc_cooling_ops);
-	if (!IS_ERR(cc_cdev->cdev))
-		list_add(&cc_cdev->node, &cc_cdev_list);
-
-	return 0;
-
-cc_err_exit:;
-	if (policy)
-		cpufreq_cpu_put(policy);
-	freq_qos_remove_request(&cc_cdev->cc_qos_req[0]);
-	kfree(cc_cdev->map_freq);
-	kfree(cc_cdev);
-
 	return ret;
+}
+
+static int cc_cooling_remove(struct platform_device *pdev)
+{
+	struct list_head *devices = platform_get_drvdata(pdev);
+	struct cc_limits_data *cc_cdev, *cc_next;
+
+	list_for_each_entry_safe(cc_cdev, cc_next, devices, node) {
+		list_del(&cc_cdev->node);
+		thermal_cooling_device_unregister(cc_cdev->cdev);
+		cc_free(cc_cdev);
+	}
+	return 0;
 }
 
 static int cc_cooling_probe(struct platform_device *pdev)
@@ -376,16 +389,28 @@ static int cc_cooling_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	struct device_node *dev_phandle, *subsys_np = NULL;
 	struct device *cpu_dev;
-	int ret = 0, idx = 0, count = 0, cpu;
-	int cpu_count = 0, first_cluster = 0;
-	int cpu_map[CPU_MAP_CT] = { -1, -1};
+	struct list_head *devices;
+	int ret, idx, cpu;
+	int cpu_count;
+
+	/* Each platform device owns its registrations, including partial probes. */
+	devices = devm_kzalloc(dev, sizeof(*devices), GFP_KERNEL);
+	if (!devices)
+		return -ENOMEM;
+	INIT_LIST_HEAD(devices);
+	platform_set_drvdata(pdev, devices);
 
 	for_each_available_child_of_node(np, subsys_np) {
+		int cpu_map[CPU_MAP_CT] = { -1, -1 };
+		int count = 0, first_cluster = 0;
+
 		cpu_count = of_count_phandle_with_args(subsys_np, "qcom,cluster0",
 							NULL);
 		for (idx = 0; idx < cpu_count; idx++) {
 			dev_phandle = of_parse_phandle(subsys_np, "qcom,cluster0",
 							idx);
+			if (!dev_phandle)
+				continue;
 			for_each_possible_cpu(cpu) {
 				cpu_dev = get_cpu_device(cpu);
 				if (cpu_dev && cpu_dev->of_node ==
@@ -396,6 +421,7 @@ static int cc_cooling_probe(struct platform_device *pdev)
 					break;
 				}
 			}
+			of_node_put(dev_phandle);
 			if (first_cluster == 1)
 				break;
 		}
@@ -405,6 +431,8 @@ static int cc_cooling_probe(struct platform_device *pdev)
 		for (idx = 0; idx < cpu_count; idx++) {
 			dev_phandle = of_parse_phandle(subsys_np, "qcom,cluster1",
 							idx);
+			if (!dev_phandle)
+				continue;
 			for_each_possible_cpu(cpu) {
 				cpu_dev = get_cpu_device(cpu);
 				if (cpu_dev && cpu_dev->of_node ==
@@ -414,39 +442,25 @@ static int cc_cooling_probe(struct platform_device *pdev)
 					break;
 				}
 			}
+			of_node_put(dev_phandle);
 			if ((first_cluster && count == 2) ||
 				(!first_cluster && (count == 1)))
 				break;
 		}
-		if (count == 0) {
-			dev_err(dev, "No cluster available\n");
-			return -EINVAL;
-		} else if (count == 2)
-			ret = cc_init(subsys_np, cpu_map);
+		if (!count)
+			ret = -EINVAL;
+		else if (count == CPU_MAP_CT)
+			ret = cc_init(devices, subsys_np, cpu_map);
 		else
-			ret = cc_init_single_cluster(subsys_np, cpu_map[0]);
+			ret = cc_init_single_cluster(devices, subsys_np, cpu_map[0]);
+		if (ret) {
+			dev_err_probe(dev, ret, "Failed to initialize %pOF\n", subsys_np);
+			of_node_put(subsys_np);
+			cc_cooling_remove(pdev);
+			return ret;
+		}
 	}
 
-	return ret;
-}
-
-static int cc_cooling_remove(struct platform_device *pdev)
-{
-	struct cc_limits_data *cc_cdev, *cc_next;
-	int idx = 0;
-
-	mutex_lock(&cc_list_lock);
-	list_for_each_entry_safe(cc_cdev, cc_next, &cc_cdev_list, node) {
-		if (cc_cdev->cdev)
-			thermal_cooling_device_unregister(cc_cdev->cdev);
-
-		list_del(&cc_cdev->node);
-		for (idx = 0; idx < CPU_MAP_CT; idx++)
-			freq_qos_remove_request(&cc_cdev->cc_qos_req[idx]);
-		kfree(cc_cdev->map_freq);
-		kfree(cc_cdev);
-	}
-	mutex_unlock(&cc_list_lock);
 	return 0;
 }
 

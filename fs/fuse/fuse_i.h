@@ -18,6 +18,7 @@
 #include <linux/pagemap.h>
 #include <linux/fuse.h>
 #include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/mount.h>
 #include <linux/wait.h>
 #include <linux/list.h>
@@ -1669,6 +1670,18 @@ struct fuse_lookup_io {
 	struct fuse_entry_bpf feb;
 };
 
+static inline void fuse_entry_bpf_put(struct fuse_entry_bpf *feb)
+{
+	if (!IS_ERR_OR_NULL(feb->backing_file)) {
+		fput(feb->backing_file);
+		feb->backing_file = NULL;
+	}
+	if (!IS_ERR_OR_NULL(feb->bpf_file)) {
+		fput(feb->bpf_file);
+		feb->bpf_file = NULL;
+	}
+}
+
 int fuse_handle_backing(struct fuse_entry_bpf *feb, struct inode **backing_inode,
 			struct path *backing_path);
 int fuse_handle_bpf_prog(struct fuse_entry_bpf *feb, struct inode *parent,
@@ -2051,6 +2064,24 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 									\
 	fer;								\
 })
+
+static inline bool fuse_bpf_backing_allowed(const struct fuse_conn *fc)
+{
+	/*
+	 * Gate FUSE-BPF lookup backing without requiring a new mount option,
+	 * because shipped MediaProvider mounts omit root_dir=. AppFuse mounts
+	 * with default_permissions and negotiates minor <= 15 in system_server,
+	 * whereas MediaProvider omits default_permissions and negotiates >= 31.
+	 */
+	return fc && !fc->default_permissions && fc->minor >= 31;
+}
+
+#else /* CONFIG_FUSE_BPF */
+
+static inline bool fuse_bpf_backing_allowed(const struct fuse_conn *fc)
+{
+	return false;
+}
 
 #endif /* CONFIG_FUSE_BPF */
 
